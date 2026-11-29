@@ -1,0 +1,116 @@
+name: Build APK
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'version.txt'
+      - '**.md'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: build-release
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Work out the version (1.5, 1.6 ... 1.9, 2.0 ... 9.9, then 10.0.0)
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          # Next version = last release + 1. With no release yet (or only old clock-style ones) it starts at 1.5.
+          LAST=$(gh release list --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || true)
+          LAST=${LAST#v}
+          if echo "$LAST" | grep -Eq '^[0-9]{1,2}\.[0-9]$'; then
+            A=${LAST%.*}; B=${LAST#*.}
+            if [ "$B" -lt 9 ]; then NEW="$A.$((B+1))"
+            elif [ "$A" -lt 9 ]; then NEW="$((A+1)).0"
+            else NEW="10.0.0"; fi
+          elif echo "$LAST" | grep -Eq '^[0-9]{1,2}\.[0-9]{1,2}\.[0-9]+$'; then
+            NEW="${LAST%.*}.$(( ${LAST##*.} + 1 ))"
+          else
+            NEW="1.5"
+          fi
+          CODE=$(( ($(date -u +%s) - 1735689600) / 60 ))   # minutes since 2025-01-01: always grows, so Android accepts every build as an update
+          echo "version=$NEW" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "Version: $NEW (code $CODE)"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Use the private signing key from GitHub Secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.QMG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::The secret QMG_KEYSTORE_BASE64 is missing. Add the signing key in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "QMG_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Install Android SDK parts
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125" "cmake;3.22.1"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Build APK
+        env:
+          APP_VERSION: ${{ steps.ver.outputs.version }}
+          APP_CODE: ${{ steps.ver.outputs.code }}
+          QMG_STORE_PASSWORD: ${{ secrets.QMG_STORE_PASSWORD }}
+          QMG_KEY_ALIAS: ${{ secrets.QMG_KEY_ALIAS }}
+          QMG_KEY_PASSWORD: ${{ secrets.QMG_KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Name and check the APK
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -e
+          mkdir -p dist
+          ls -l app/build/outputs/apk/release/
+          cp app/build/outputs/apk/release/*.apk "dist/QmgStudio-v${VERSION}.apk"
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BT="$SDK/build-tools/34.0.0"
+          "$BT/apksigner" verify --verbose --print-certs "dist/QmgStudio-v${VERSION}.apk"
+          "$BT/aapt2" dump badging "dist/QmgStudio-v${VERSION}.apk" > /tmp/badging.txt
+          head -3 /tmp/badging.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QmgStudio-apk
+          path: dist/*.apk
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -e
+          APK="dist/QmgStudio-v${VERSION}.apk"
+          # re-running the same version replaces the old release instead of failing
+          gh release delete "v${VERSION}" --cleanup-tag --yes > /dev/null 2>&1 || true
+          gh release create "v${VERSION}" "$APK" \
+            --target "$GITHUB_SHA" \
+            --title "Qmg Studio v${VERSION}" \
+            --notes-file RELEASE_NOTES.txt
+          echo "Release published: v${VERSION}"

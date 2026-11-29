@@ -1,0 +1,8 @@
+What's new
+- Drag and pinch the video on the phone preview
+- Choose the background colour, or "Match video"
+- Bootloop guard: the module turns itself off after 3 failed boots
+- "Restore original animation" in Tools
+- Faster root check and a friendly loading animation
+- Simple version numbers (1.5, 1.6 ...)
+- Safer installs and updates (checks and tighter root commands)
